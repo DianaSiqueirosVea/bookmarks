@@ -141,6 +141,11 @@ jobs:
           fs.appendFileSync(e.GITHUB_STEP_SUMMARY, md + "\n");
           EOF
 
+      - name: Controlled quality gate failure
+        run: |
+          echo "::error::Intentional quality gate failure"
+          exit 1
+
   e2e:
     name: e2e
     needs: checks
