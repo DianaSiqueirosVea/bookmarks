@@ -31,20 +31,115 @@ jobs:
         run: npm ci
 
       - name: Typecheck backend
+        id: typecheck
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npx --no -- tsc -p server/tsconfig.json
 
       - name: Build frontend
+        id: build
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run build -w web
 
+      # Two "--": the first ends `npm run`'s own options, the second reaches the root script
+      # (`npm test -w <ws>`), so the inner npm forwards the flags to vitest instead of reading
+      # them as npm config. Paths are absolute because vitest resolves them from the workspace.
       - name: Server tests
+        id: test_server
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run test:server
+        run: >-
+          npm run test:server -- --
+          --reporter=default --reporter=junit
+          --outputFile.junit="$GITHUB_WORKSPACE/reports/results/junit-server.xml"
 
       - name: Web tests
+        id: test_web
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
-        run: npm run test:web
+        run: >-
+          npm run test:web -- --
+          --reporter=default --reporter=junit
+          --outputFile.junit="$GITHUB_WORKSPACE/reports/results/junit-web.xml"
+
+      - name: Upload JUnit reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-pr-${{ github.event.pull_request.number }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/results/junit-server.xml
+            reports/results/junit-web.xml
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Informational only: it reads real outcomes and reports and never changes the job result.
+      # tests/failures/errors come from the root <testsuites> element; vitest writes skipped only
+      # on each <testsuite>, so skipped is summed there. Each count is read from a single place.
+      - name: Execution summary
+        if: ${{ !cancelled() }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          OUT_TYPECHECK: ${{ steps.typecheck.outcome }}
+          OUT_BUILD: ${{ steps.build.outcome }}
+          OUT_TEST_SERVER: ${{ steps.test_server.outcome }}
+          OUT_TEST_WEB: ${{ steps.test_web.outcome }}
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const icons = { success: "✅ success", failure: "❌ failure", skipped: "⏭️ skipped", cancelled: "🚫 cancelled" };
+          const status = (o) => icons[o] ?? `❔ ${o || "unknown"}`;
+          const NA = "data not available";
+
+          function readJUnit(file) {
+            let xml;
+            try { xml = fs.readFileSync(file, "utf8"); } catch { return { error: "report not found" }; }
+            const root = xml.match(/<testsuites\b([^>]*)>/);
+            if (!root) return { error: "report could not be parsed" };
+            const attr = (s, n) => { const m = s.match(new RegExp(`\\b${n}="(\\d+)"`)); return m ? Number(m[1]) : NaN; };
+            const r = { tests: attr(root[1], "tests"), failures: attr(root[1], "failures"), errors: attr(root[1], "errors"), skipped: 0 };
+            for (const s of xml.matchAll(/<testsuite\s([^>]*)>/g)) r.skipped += attr(s[1], "skipped");
+            if (Object.values(r).some(Number.isNaN)) return { error: "report could not be parsed" };
+            return r;
+          }
+
+          const e = process.env;
+          const reports = {
+            Backend: readJUnit(`${e.GITHUB_WORKSPACE}/reports/results/junit-server.xml`),
+            Frontend: readJUnit(`${e.GITHUB_WORKSPACE}/reports/results/junit-web.xml`),
+          };
+          const keys = ["tests", "failures", "errors", "skipped"];
+          const row = (name, r) => r.error ? `| ${name} | ${NA} (${r.error}) | — | — | — |` : `| ${name} | ${keys.map((k) => r[k]).join(" | ")} |`;
+          const ok = Object.values(reports).filter((r) => !r.error);
+          const total = Object.values(reports).every((r) => !r.error)
+            ? Object.fromEntries(keys.map((k) => [k, ok.reduce((a, r) => a + r[k], 0)]))
+            : { error: "at least one report is unavailable" };
+
+          const md = [
+            "## checks — Execution Summary",
+            "",
+            `- **Pull Request:** #${e.PR_NUMBER}`,
+            `- **Commit SHA (PR head):** \`${e.HEAD_SHA}\``,
+            `- **Merge commit tested:** \`${e.MERGE_SHA}\``,
+            `- **Execution ID:** ${e.RUN_ID} (attempt ${e.RUN_ATTEMPT})`,
+            "",
+            "| Validation | Status |",
+            "|---|---|",
+            `| Backend type-check | ${status(e.OUT_TYPECHECK)} |`,
+            `| Frontend build | ${status(e.OUT_BUILD)} |`,
+            `| Backend tests | ${status(e.OUT_TEST_SERVER)} |`,
+            `| Frontend tests | ${status(e.OUT_TEST_WEB)} |`,
+            "",
+            "| JUnit report | Tests | Failures | Errors | Skipped |",
+            "|---|---|---|---|---|",
+            row("Backend", reports.Backend),
+            row("Frontend", reports.Frontend),
+            row("**Total**", total),
+            "",
+          ].join("\n");
+          fs.appendFileSync(e.GITHUB_STEP_SUMMARY, md + "\n");
+          EOF
 
   e2e:
     name: e2e
@@ -68,6 +163,7 @@ jobs:
         run: npm run e2e:install -- --with-deps
 
       - name: Playwright E2E
+        id: playwright
         run: npm run test:e2e
 
       - name: Upload Playwright artifacts
@@ -81,3 +177,47 @@ jobs:
             test-results/
           if-no-files-found: ignore
           retention-days: 14
+
+      # Informational only: reads the stats block of the JSON report that playwright.config.ts
+      # already writes, and never changes the job result.
+      - name: Execution summary
+        if: ${{ !cancelled() }}
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          OUT_PLAYWRIGHT: ${{ steps.playwright.outcome }}
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const icons = { success: "✅ success", failure: "❌ failure", skipped: "⏭️ skipped", cancelled: "🚫 cancelled" };
+          const status = (o) => icons[o] ?? `❔ ${o || "unknown"}`;
+          const e = process.env;
+          const keys = ["expected", "unexpected", "flaky", "skipped"];
+
+          let stats, error;
+          try {
+            stats = JSON.parse(fs.readFileSync(`${e.GITHUB_WORKSPACE}/reports/results/playwright.json`, "utf8")).stats;
+            if (!stats || keys.some((k) => !Number.isInteger(stats[k]))) error = "report could not be parsed";
+          } catch (err) {
+            error = err.code === "ENOENT" ? "report not found" : "report could not be parsed";
+          }
+
+          const md = [
+            "## e2e — Execution Summary",
+            "",
+            `- **Pull Request:** #${e.PR_NUMBER}`,
+            `- **Commit SHA (PR head):** \`${e.HEAD_SHA}\``,
+            `- **Merge commit tested:** \`${e.MERGE_SHA}\``,
+            `- **Execution ID:** ${e.RUN_ID} (attempt ${e.RUN_ATTEMPT})`,
+            `- **Playwright E2E:** ${status(e.OUT_PLAYWRIGHT)}`,
+            "",
+            "| Expected | Unexpected | Flaky | Skipped |",
+            "|---|---|---|---|",
+            error ? `| data not available (${error}) | — | — | — |` : `| ${keys.map((k) => stats[k]).join(" | ")} |`,
+            "",
+          ].join("\n");
+          fs.appendFileSync(e.GITHUB_STEP_SUMMARY, md + "\n");
+          EOF
